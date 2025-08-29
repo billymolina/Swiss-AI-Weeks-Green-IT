@@ -1,0 +1,88 @@
+Measuring Energy Consumption of MLX Workloads on Apple Silicon
+
+Real-Time Power Monitoring Tools on Apple Silicon
+
+Use powermetrics: Apple’s built-in command-line utility powermetrics provides real-time power usage data for Apple Silicon components. Running it with sudo yields metrics like CPU, GPU, and Neural Engine (ANE) power draw in milliwatts (mW) updated at regular intervals ￼. For example:
+	•	Basic usage: Open Terminal and execute:
+
+sudo powermetrics 
+
+By default, it outputs a stream of power data every few seconds. You can filter the output to focus on power metrics. For instance:
+
+sudo powermetrics | grep " Power"
+
+This will print lines such as:
+
+CPU Power: 16935 mW  
+GPU Power: 82 mW  
+ANE Power: 0 mW  
+Combined Power (CPU + GPU + ANE): 17017 mW [oai_citation:1‡stackoverflow.com](https://stackoverflow.com/questions/4602828/how-to-get-power-usage-on-a-mac#:~:text=%24%20sudo%20powermetrics%20,Power)  
+
+This indicates instantaneous power usage of each component and their sum (“Combined Power”). As your MLX-based LLM runs, you can watch these values change – e.g. GPU Power rising when the GPU is busy and the combined CPU+GPU+ANE power increasing accordingly ￼.
+
+	•	Custom sampling: You can adjust sampling frequency and select specific samplers. For example, to sample CPU, GPU, and ANE power every 1 second, run:
+
+sudo powermetrics --samplers cpu_power,gpu_power,ane_power -i 1000  
+
+(The interval -i is in milliseconds.) This outputs the power in mW for each interval. Running this in a separate terminal while your MLX workload executes gives a live view of power draw.
+
+	•	Understanding output: The powermetrics output shows each component’s power draw and sometimes a “Combined Power”, which on newer macOS corresponds to the sum of CPU, GPU, and ANE power ￼. (Older versions also reported DRAM power and a “Package Power” for the whole SoC; recent versions emphasize combined CPU/GPU/ANE power.)
+
+Third-Party CLI Tools for live monitoring: There are open-source tools that build on powermetrics to present a clearer real-time dashboard:
+	•	asitop: A Python-based terminal tool (inspired by Nvidia’s nvtop) that displays Apple Silicon performance metrics including CPU and GPU frequencies, utilization, and power usage. It uses powermetrics under the hood (thus requires sudo) and shows CPU power, GPU power, and ANE power with live updating charts ￼ ￼. This can be useful to watch power consumption while an MLX model is running, without manually parsing text output. Install via pip (pip install asitop) and run with sudo asitop to see a live dashboard.
+	•	macmon: A Rust-based terminal UI tool that does not require sudo, because it taps into the same underlying Apple power metrics API that powermetrics uses (undocumented) with user-level access ￼. It provides a compact view of system stats, and importantly displays power consumption broken down by CPU, GPU, and ANE, plus total system power in real time ￼. This tool is handy for monitoring MLX inference interactively, showing how much each processor is drawing (e.g. to verify if the Neural Engine is being utilized by the workload).
+
+Using these real-time tools, you can monitor instantaneous power usage while running large language models on MLX. For example, if you run an MLX-based LLM inference, you might open a second terminal with powermetrics or asitop to watch the GPU power spike when the model uses the GPU (and see the GPU frequency and utilization details) ￼. This immediate feedback helps in understanding which hardware component the ML model is stressing and how power consumption fluctuates during runtime.
+
+Cumulative Energy Tracking Methods
+
+While real-time monitoring gives moment-to-moment power draw, you often want total energy usage (e.g. how many Joules or mWh a full inference or training session consumed). Apple’s tools allow this via either integrating power over time or using special sampling modes:
+	•	Integrate power readings over time: The simplest approach is to log powermetrics output during the run and integrate it manually. For instance, run powermetrics with a known interval and capture its output to a file. Each sample gives power in mW (which is energy per second). Multiply each sample by the interval (in seconds) to get an energy increment (milliJoules) and sum these up. This can be done via a script:
+	1.	Start powermetrics with a short interval (e.g. 100–200 ms for fine granularity) and direct output to a file:
+
+sudo powermetrics -i 100 -s cpu_power,gpu_power,ane_power -o power.log
+
+This runs until you stop it (or use a duration flag), logging power readings.
+
+	2.	Run your MLX workload simultaneously.
+	3.	Stop powermetrics after the run and parse the power.log to calculate cumulative energy. For example, sum Combined Power (or sum CPU+GPU+ANE if combined isn’t logged) over the samples and multiply by the interval. This yields total mW·ms, which you can convert to Joules (1 mW for 1 second = 0.001 J).
+
+	•	Signal-based energy measurement with powermetrics: A more precise method uses powermetrics’ triggered sampling mode with UNIX signals. powermetrics can accumulate energy data between explicit start/stop signals:
+Example Procedure:
+	1.	Launch powermetrics in the background with no periodic output, enabling CPU/GPU power samplers and an output file. For instance:
+
+sudo powermetrics -i 0 -a 0 -s cpu_power,gpu_power -o runPower.log &
+
+Here -i 0 -a 0 puts it in a mode waiting for SIGINFO signals to sample/reset counters ￼.
+
+	2.	Warm-up: Give powermetrics a second or two to initialize (it may start accumulating from launch). Then send it a SIGINFO (on macOS, typically triggered by pressing Ctrl+T in its terminal or using kill -INFO <pid>). The first SIGINFO resets the counters at the beginning of the interval you want to measure ￼.
+	3.	Run your MLX workload (e.g., start the LLM inference right after resetting).
+	4.	Upon completion, send a second SIGINFO to powermetrics and then terminate it. The second signal causes powermetrics to log the energy used by CPU and GPU between the two signals (effectively integrating the power draw over that period) ￼. The output file will contain entries for total energy (or average power over the interval) for each component during the run.
+Using this method, researchers were able to measure the cumulative energy dissipation of specific code sections on Apple Silicon ￼. It automates the integration internally, improving accuracy over manual summation since it captures the actual energy between two points in time.
+
+	•	Instruments energy log: If you prefer a GUI approach, you can use Xcode’s Instruments (discussed below) to record a trace of your app’s execution. The Power Profiler instrument can log energy usage over time and you can deduce total energy by examining the area under the power-vs-time curve in the timeline. Instruments may also provide summary statistics for energy usage during the recorded run.
+
+In practice, for a quick script-based solution, the signal-triggered powermetrics method is very powerful. It allows you to bracket the exact portion of code (e.g., the LLM inference loop) and measure only that section’s energy. For example, a recent HPC study used this technique to measure the energy of matrix multiplication on M1–M4 chips, confirming that powermetrics can report the energy used between a start and stop signal rather than just instantaneous power ￼.
+
+Using Xcode Instruments for Energy Profiling
+
+Apple provides developer tooling to profile energy usage in a more visual and comprehensive way:
+	•	Power Profiler Instrument: Newer versions of Xcode (Xcode 26 and later) introduce a dedicated Power Profiler instrument. This tool records an app’s energy usage across various subsystems. When you run your MLX-based application through Instruments with this profiler, it will track power drawn by CPU, GPU, and other components (like network or disks, if applicable) over time ￼. The result is a timeline showing how energy consumption correlates with your code execution. This is useful for identifying which stages of an LLM processing pipeline are most energy-intensive. The Power Profiler provides both real-time graphs and cumulative data, so you can measure total energy for the run or compare average power during different segments. (Instruments can also overlay CPU/GPU utilization, so you can correlate high power with high utilization easily.)
+	•	Foundation Models Instrument: Alongside power metrics, Xcode 26 also added a Foundation Models instrument aimed at profiling machine learning workloads (especially those using Apple’s new frameworks) ￼. This instrument can help analyze performance of ML model execution in your app (e.g. model load times, inference durations, etc.). While it’s not a power measurement tool per se, using it in tandem with the Power Profiler can give a full picture: you can see when during the model execution certain power spikes occur. This is particularly relevant for MLX if you want to optimize an LLM – e.g., you might find that a certain layer causes a GPU power surge, indicating a hotspot for optimization.
+	•	Activity Monitor & Energy Impact: macOS’s built-in Activity Monitor provides an “Energy Impact” metric for processes, which is a relative score (0–20 scale) indicating how much energy a process is using. While this can show that your MLX process is very high in energy impact when running an LLM, it does not give quantitative power (wattage) readings ￼. It’s more useful for casual observation and is less precise. For development purposes, Instruments or powermetrics are preferred to get actual power numbers.
+
+How to use Instruments: To use the Power Profiler, connect your Mac (or run on the Mac itself), open Instruments, select the Power profiling template (or add the Power Profiler instrument to a blank template). Launch your MLX application through Instruments. As it runs, you’ll see graphs of power usage. You can stop the recording when done and inspect the data. Instruments will show the breakdown of energy usage – for example, how much average power (in mW) the CPU, GPU, and other components consumed during the run. This tool is very handy for post-run analysis and for generating reports on energy usage. Keep in mind that using Instruments adds some overhead and is best for profiling scenarios rather than minimal-overhead measurement.
+
+Limitations and Accuracy Considerations
+
+When measuring energy on Apple Silicon, keep the following in mind:
+	•	Component coverage: The powermetrics readings focus on SoC components like CPU, GPU, ANE (and on some systems, DRAM). However, they do not account for all system power draw. In fact, the reported “Combined Power (CPU+GPU+ANE)” can underestimate total power usage significantly. For example, one user found that on an M4 Pro Mac Mini, the sum of CPU/GPU/ANE power was only about 40% of the actual wall power (the whole system wattage was ~2.5× higher) ￼. The discrepancy comes from other contributors: memory power (if not reported), efficiency losses, and peripherals aren’t fully counted in those three numbers.
+	•	Approximation and granularity: The power values given are estimates provided by the OS. Apple does not publicly document their exact accuracy. They are generally good for relative comparisons and optimization (Apple uses them internally for power management), but they might not be exact in an absolute sense ￼. Sudden spikes or very brief events may be averaged out depending on the sampling interval. You can reduce the interval (e.g., to 100 ms or use the signal method) to capture shorter events, but there is a trade-off: extremely short bursts of high power might still not register if they occur between samples.
+	•	Stability and warm-up: It’s recommended to allow powermetrics to warm up for a second or two before trusting the data, as initial samples can be off. The signal-based approach noted above specifically included a pre-run reset period (2 seconds) to ensure stable measurements ￼. Likewise, when using Instruments, discard any anomalous readings at the very start of recording if the app wasn’t fully running yet.
+	•	Root privileges and APIs: By default, powermetrics requires root access (hence the use of sudo). This is a consideration if you want to script measurements. Tools like asitop simply prompt for sudo. The alternative macmon tool shows that there is an internal API to get these metrics without root ￼, but Apple has not (as of now) provided an official public framework for developers to read power counters programmatically. So, you are generally relying on Apple’s utilities or unofficial libraries. Always use caution with third-party tools that use private APIs, as they might break with OS updates.
+	•	Variability: Run-to-run variability in power can occur due to background processes, thermal throttling, etc. For example, if the Mac’s cooling kicks in or other apps are running, power draw might fluctuate. It’s good practice to close other intensive applications and run tests multiple times to get a reliable average. The HPC researchers measuring Apple Silicon noted that capturing consistent power data was challenging and required careful control of conditions ￼.
+	•	Total energy vs. instantaneous power: Make sure to distinguish what you need. If you care about battery life impact or total energy cost of running an LLM, focus on cumulative energy (as described above). If you care about power peaks (which relate to heat and performance throttling), watch the instantaneous readings. Apple’s tools can do both, but interpreting the data correctly is key. For instance, a high “Combined Power” spike to 15 W for a short time might have minimal impact on battery, whereas a sustained 10 W draw over minutes is more significant energy-wise.
+
+In summary, Apple’s MLX framework can leverage CPU, GPU, and Neural Engine on Apple Silicon, and there are robust ways to monitor how much power these ML workloads consume. Using powermetrics (directly or via tools like asitop/macmon) gives real-time insight into power usage on each hardware unit ￼. For deeper analysis, Xcode Instruments’ Power Profiler provides an in-depth view of energy consumption over time in the context of your app’s execution ￼. And for research or automated testing, you can employ powermetrics’ logging and signaling capabilities to measure total energy used by an LLM inference/training session with fine granularity ￼. Just be mindful of the accuracy limits – these tools provide very useful estimates, but not a perfect wattmeter. With these methodologies, developers and researchers on Apple Silicon can obtain both live power profiles and cumulative energy metrics for MLX-based large language model workloads, enabling optimization for better efficiency.
+
+Sources: Proper use of Apple’s powermetrics utility and developer tools is documented in examples and community references ￼ ￼. The techniques for signal-based energy measurement and notes on accuracy have been validated in recent studies ￼ ￼, while tools like macmon are highlighted for their convenience in monitoring Apple Silicon’s unique hardware (CPU/GPU/ANE) power usage ￼. These resources underscore how to gather power/energy data on Macs with M1/M2/M3 chips and what caveats to consider along the way.
